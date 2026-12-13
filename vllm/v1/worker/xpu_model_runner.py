@@ -47,8 +47,12 @@ def _torch_cuda_wrapper():
 
     # torch.xpu.Event does not accept the ``blocking`` or ``external`` kwargs
     # that torch.cuda.Event supports, so drop them here.
-    def _xpu_event(*args, blocking=None, external=None, **kwargs):
-        return torch.xpu.Event(*args, **kwargs)
+    # Windows XPU port (2026-12-12): a class, not a function. Model code imported after this patch uses
+    # `torch.cuda.Event | None` as a class-level annotation (vllm\models\deepseek_v41\common\engram.py, which the
+    # Qwen4 package imports), and `function | None` is a TypeError. Calling it still returns a torch.xpu.Event.
+    class _xpu_event:  # noqa: N801
+        def __new__(cls, *args, blocking=None, external=None, **kwargs):
+            return torch.xpu.Event(*args, **kwargs)
 
     torch.cuda.Event = _xpu_event
     torch.cuda.graph = partial(torch.xpu.graph)

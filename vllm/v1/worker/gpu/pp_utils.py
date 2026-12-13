@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pipeline Parallelism utils for V2 Model Runner."""
 
+import sys
 from collections import deque
 from dataclasses import dataclass
 
@@ -16,6 +17,20 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
 PP_POSITIONS_KEY = "pp_positions"
+# XPU on Windows has no device collectives (no oneCCL); the PP groups run on gloo,
+# which only moves CPU tensors. Stage the small token/count broadcasts through
+# host memory there, the same way xpu_ram_relay.py does for the communicator.
+_STAGE_VIA_HOST = sys.platform == "win32" and current_platform.is_xpu()
+
+
+def _broadcast(tensor: torch.Tensor, src: int, group) -> None:
+    if _STAGE_VIA_HOST and tensor.device.type != "cpu":
+        host = tensor.detach().to("cpu")
+        torch.distributed.broadcast(host, src=src, group=group)
+        tensor.copy_(host)
+        return
+    torch.distributed.broadcast(tensor, src=src, group=group)
+
 
 
 @dataclass(slots=True)
@@ -251,7 +266,7 @@ class PPHandler:
         if self.sampled_tokens_broadcast:
             with torch.cuda.stream(self.broadcast_stream):
                 self.broadcast_stream.wait_stream(self.main_stream)
-                torch.distributed.broadcast(
+                _broadcast(
                     draft_tokens, src=self.last_rank, group=self.broadcast_group
                 )
                 draft_tokens.record_stream(self.broadcast_stream)
@@ -278,10 +293,10 @@ class PPHandler:
                 num_reqs, sample_len, dtype=torch.int64, device=self.device
             )
             combined = torch.empty(2, num_reqs, dtype=torch.int32, device=self.device)
-            torch.distributed.broadcast(
+            _broadcast(
                 sampled_tokens, src=self.last_rank, group=self.broadcast_group
             )
-            torch.distributed.broadcast(
+            _broadcast(
                 combined, src=self.last_rank, group=self.broadcast_group
             )
             draft_tokens = None
@@ -289,7 +304,7 @@ class PPHandler:
                 draft_tokens = sampled_tokens.new_empty(
                     num_reqs, self.num_speculative_steps
                 )
-                torch.distributed.broadcast(
+                _broadcast(
                     draft_tokens, src=self.last_rank, group=self.broadcast_group
                 )
             event = self.broadcast_stream.record_event()
@@ -336,13 +351,13 @@ class PPHandler:
             self.broadcast_stream.wait_stream(self.main_stream)
             # receive() allocates the same width on the other ranks.
             assert sampled_token_ids.shape[-1] == self._sample_len(input_batch)
-            torch.distributed.broadcast(
+            _broadcast(
                 sampled_token_ids.contiguous(),
                 src=self.last_rank,
                 group=self.broadcast_group,
             )
             combined = torch.stack((num_sampled, num_rejected), dim=0)
-            torch.distributed.broadcast(
+            _broadcast(
                 combined, src=self.last_rank, group=self.broadcast_group
             )
             for tensor in (sampled_token_ids, num_sampled, num_rejected):

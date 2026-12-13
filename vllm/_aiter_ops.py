@@ -6313,4 +6313,6 @@ if current_platform.is_rocm() and IS_AITER_FOUND:
     logging.getLogger("aiter").addFilter(_AITER_UNTUNED_GEMM_SHAPES)
 # A forked engine or worker process must see the environment it was forked
 # with, as a spawned one would, not the flags read at import.
-os.register_at_fork(after_in_child=rocm_aiter_ops.refresh_env_variables)
+# Windows XPU port (2026-12-12): there is no fork on Windows and os has no register_at_fork there.
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=rocm_aiter_ops.refresh_env_variables)

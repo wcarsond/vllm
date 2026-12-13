@@ -8,6 +8,8 @@ import ctypes
 import logging
 import multiprocessing
 import os
+import platform
+from shutil import which
 import signal
 import sys
 from collections.abc import Callable, Generator
@@ -303,6 +305,11 @@ def find_loaded_libraries(lib_name: str) -> list[str]:
     shared libraries loaded by the process. We can use this file to find the path of the
     loaded library.
     """  # noqa
+    if platform.system() == "Windows":
+        # Windows XPU port: no /proc. Only the two libraries the port ever asked about.
+        if "cumem_allocator" in lib_name:
+            return [os.path.join(os.path.dirname(__file__), "..", "cumem_allocator.pyd")]
+        return []
     # Match the mapped file's name, not the whole line: an unrelated library
     # whose name merely contains lib_name (e.g. TileLang's libcudart_stub.so
     # when looking for libcudart) or a directory component containing it must

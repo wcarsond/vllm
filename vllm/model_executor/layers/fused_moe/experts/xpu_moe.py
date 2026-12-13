@@ -178,6 +178,17 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Bind XpuFusedMoe and prepack weights in place for this device's GEMM."""
         self._layer = cast("RoutedExperts", layer)
+        if (
+            not is_weights_pre_processed()
+            and not hasattr(XpuFusedMoe, "prepack_weights")
+            and self._layer.w13_weight.dtype in (torch.bfloat16, torch.float16)
+        ):
+            self._layer.w13_weight.data = (
+                self._layer.w13_weight.data.transpose(-1, -2).contiguous()
+            )
+            self._layer.w2_weight.data = (
+                self._layer.w2_weight.data.transpose(-1, -2).contiguous()
+            )
         self.initialize_weights(
             self._layer.w13_weight,
             self._layer.w2_weight,
@@ -186,7 +197,11 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             self._layer.expert_map,
         )
         assert self.fused_moe_impl is not None
-        if not is_weights_pre_processed():
+        # Windows XPU port (2026-12-12): vllm-xpu-kernels 0.1.16 (installed here) has no prepack_weights();
+        # in that version XpuFusedMoe.__init__ already repacks int4 weights in place, and bf16/fp16 are transposed above.
+        if not is_weights_pre_processed() and hasattr(
+            self.fused_moe_impl, "prepack_weights"
+        ):
             self.fused_moe_impl.prepack_weights()
 
     def apply(

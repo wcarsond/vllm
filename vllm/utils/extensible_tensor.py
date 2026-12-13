@@ -209,7 +209,9 @@ _DLManagedTensor._fields_ = [
 _PyCapsule_New = ctypes.PYFUNCTYPE(
     ctypes.py_object, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p
 )(("PyCapsule_New", ctypes.pythonapi))
-_malloc = ctypes.CDLL(None).malloc
+# Windows XPU port (2026-12-12): ctypes.CDLL(None) ("this process") only exists on POSIX; on Windows malloc comes
+# from the universal C runtime. This module's buffers are CUDA-only, but it is imported on every platform.
+_malloc = (ctypes.CDLL("ucrtbase") if sys.platform == "win32" else ctypes.CDLL(None)).malloc
 _malloc.restype = ctypes.c_void_p
 _malloc.argtypes = [ctypes.c_size_t]
 

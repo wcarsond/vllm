@@ -4,14 +4,21 @@
 import contextlib
 import os
 from datetime import timedelta
+import sys
 from typing import TYPE_CHECKING
 
 import torch
 
 # import custom ops, trigger op registration
 import vllm_xpu_kernels._C  # noqa
-import vllm_xpu_kernels._moe_C  # noqa
 import vllm_xpu_kernels._xpu_C  # noqa
+
+# _moe_C is only built when the kernels were configured with
+# MOE_KERNELS_ENABLED (off in the Windows build until its grouped GEMM file
+# can be compiled). Dense models do not touch it; MoE models fail at use
+# with a missing-op error instead of taking the whole platform down here.
+with contextlib.suppress(ImportError):
+    import vllm_xpu_kernels._moe_C  # noqa
 
 import vllm.envs as envs
 from vllm.logger import init_logger
@@ -312,6 +319,23 @@ class XPUPlatform(Platform):
             return AttentionBackendEnum.TRITON_ATTN.get_path()
         elif selected_backend == AttentionBackendEnum.FLASH_ATTN:
             return cls._get_flash_attn_path(attn_selector_config.block_size)
+        elif (
+            sys.platform == "win32"
+            and selected_backend is None
+            and os.environ.get("VLLM_XPU_WINDOWS_TRITON_DEFAULT") == "1"
+        ):
+            # History: on 2026-10-10 the cutlass flash-attention kernels took the
+            # device down on every launch under Windows. The cause was a 32-bit
+            # `long` holding 64-bit addresses in cutlass-sycl's block-2D copy atoms
+            # (fixed in the kernel build; see scripts/vllm-xpu-windows/PORT-NOTES.md).
+            # With the fix, cutlass is 1.7-4.5x faster than Triton at 4K-32K of
+            # context, so the default is upstream's again. This switch keeps the
+            # Triton default one environment variable away for an unfixed build.
+            logger.info_once(
+                "Windows: using Triton Attention backend by default "
+                "(VLLM_XPU_WINDOWS_TRITON_DEFAULT=1)."
+            )
+            return AttentionBackendEnum.TRITON_ATTN.get_path()
         elif selected_backend:
             raise ValueError(
                 f"Invalid attention backend for {cls.device_name}, "
@@ -434,6 +458,81 @@ class XPUPlatform(Platform):
         compilation_config = vllm_config.compilation_config
         if compilation_config.compile_sizes is None:
             compilation_config.compile_sizes = []
+
+        if (
+            sys.platform == "win32"
+            and vllm_config.parallel_config.world_size > 1
+            and compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+        ):
+            # Windows, two cards. Until 2026-10-13 graphs were off here: the exchange's helper thread and host-side waits
+            # could not be recorded (capturing left both cards faulted at the first all_reduce, 2026-10-11). The exchange
+            # is now graph-safe for decode-size all_reduces (<= 64 KB: sequence kept on the card, helper driven by headers
+            # the card writes; server/graph-test, 200 replays bit-exact). Larger all_reduces stay host-driven and refuse to
+            # be recorded, so keep only the capture sizes whose all_reduce (tokens x hidden x dtype) fits in 64 KB; larger
+            # batches (prefill) run without a graph. VLLM_XPU_TP_GRAPHS=0 restores graphs-off.
+            import os as _os
+            sizes = list(compilation_config.cudagraph_capture_sizes or [])
+            cap = 0
+            if _os.environ.get("VLLM_XPU_TP_GRAPHS", "1") != "0" and vllm_config.model_config is not None:
+                hidden = vllm_config.model_config.get_hidden_size()
+                elem = vllm_config.model_config.dtype.itemsize
+                cap = (64 << 10) // max(1, hidden * elem)
+                sizes = [s for s in sizes if s <= cap]
+            if sizes:
+                compilation_config.cudagraph_capture_sizes = sizes
+                compilation_config.max_cudagraph_capture_size = max(sizes)
+                if compilation_config.prefill_cudagraph_capture_token_sizes is not None:
+                    compilation_config.prefill_cudagraph_capture_token_sizes = [
+                        s
+                        for s in compilation_config.prefill_cudagraph_capture_token_sizes
+                        if s <= cap
+                    ]
+                if compilation_config.max_prefill_cudagraph_capture_tokens is not None:
+                    compilation_config.max_prefill_cudagraph_capture_tokens = min(
+                        compilation_config.max_prefill_cudagraph_capture_tokens, cap
+                    )
+                q_len = max(1, vllm_config.uniform_decode_query_len)
+                req_cap = max(1, cap // q_len)
+                if compilation_config.decode_cudagraph_capture_request_sizes is not None:
+                    compilation_config.decode_cudagraph_capture_request_sizes = [
+                        r
+                        for r in compilation_config.decode_cudagraph_capture_request_sizes
+                        if r * q_len <= cap
+                    ]
+                if compilation_config.max_decode_cudagraph_capture_requests is not None:
+                    compilation_config.max_decode_cudagraph_capture_requests = min(
+                        compilation_config.max_decode_cudagraph_capture_requests,
+                        req_cap,
+                    )
+                compilation_config.max_decode_cudagraph_capture_tokens = min(
+                    compilation_config.max_decode_cudagraph_capture_tokens or cap, cap
+                )
+                spec_cfg = vllm_config.speculative_config
+                if (
+                    spec_cfg is not None
+                    and spec_cfg.draft_sample_method == "greedy"
+                    and not spec_cfg.enable_adaptive_verification
+                    and not spec_cfg.use_local_argmax_reduction
+                ):
+                    spec_cfg.use_local_argmax_reduction = True
+                    logger.info_once(
+                        "Windows XPU with %d cards: enabling use_local_argmax_reduction "
+                        "for greedy speculative drafting so draft CUDA graphs stay "
+                        "within the 64 KB exchange path.",
+                        vllm_config.parallel_config.world_size,
+                    )
+                logger.warning_once(
+                    "Windows XPU with %d cards: graph capture limited to batch sizes %s (each all_reduce <= 64 KB, the "
+                    "exchange's graph-safe path); larger batches run without a graph.",
+                    vllm_config.parallel_config.world_size, str(sizes),   # str: warning_once caches its args
+                )
+            else:
+                compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+                logger.warning_once(
+                    "Windows XPU with %d cards: disabling cudagraph_mode (VLLM_XPU_TP_GRAPHS=0, or no capture size "
+                    "fits the exchange's 64 KB graph-safe path; cap %d tokens); torch.compile stays on.",
+                    vllm_config.parallel_config.world_size, cap,
+                )
 
         if (
             vllm_config.model_config is not None

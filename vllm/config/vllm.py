@@ -133,6 +133,7 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "MuseSparkForConditionalGeneration",
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
         "Qwen4ExpMTP",
         "Step5ForCausalLM",
         "Step5ForConditionalGeneration",
@@ -830,6 +831,9 @@ class VllmConfig:
         ):
             return []
         max_requests = self.scheduler_config.max_num_seqs
+        max_tokens = self.compilation_config.max_decode_cudagraph_capture_tokens
+        if max_tokens is not None:
+            max_requests = min(max_requests, max_tokens)
         return validate_cudagraph_capture_grid(
             current_platform.get_decode_cudagraph_capture_grid(max_requests),
             max_requests,
@@ -1586,6 +1590,7 @@ class VllmConfig:
             in (
                 "Qwen4ExpForCausalLM",
                 "Qwen4ExpForConditionalGeneration",
+                "Qwen4MoeForConditionalGeneration",
             )
         ):
             if self.parallel_config.use_ubatching:

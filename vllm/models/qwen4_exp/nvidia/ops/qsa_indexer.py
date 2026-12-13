@@ -5,6 +5,7 @@
 import torch
 
 import vllm.envs as envs
+from vllm import _custom_ops as ops
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
 )
@@ -14,7 +15,9 @@ from vllm.utils.flashinfer import has_flashinfer_topk_varlen_gvr2
 from vllm.utils.math_utils import round_up
 
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
-_DECODE_BLOCK_N = 64
+_DECODE_BLOCK_N = 32 if current_platform.is_xpu() else 64
+# Intel Triton 3.8 requires tl.dot N >= 16 (sub-group size); plain decode has N=1*4.
+_DECODE_MIN_DOT_N = 16 if current_platform.is_xpu() else 1
 
 
 @triton.jit
@@ -38,10 +41,13 @@ def _qsa_mqa_paged_uniform_kernel(
     BLOCK_N: tl.constexpr,
     TILES_PER_PROG: tl.constexpr,
     STAGES: tl.constexpr,
+    MIN_DOT_N: tl.constexpr = 1,
 ) -> None:
     NUM_COLUMNS: tl.constexpr = PAGE_TABLE_WIDTH * PAGE_SIZE
-    DECODE_QUERY_LEN_PADDED: tl.constexpr = triton.next_power_of_2(DECODE_QUERY_LEN)
     NUM_HEADS_PADDED: tl.constexpr = triton.next_power_of_2(NUM_HEADS)
+    DECODE_QUERY_LEN_PADDED: tl.constexpr = max(
+        triton.next_power_of_2(DECODE_QUERY_LEN), MIN_DOT_N // NUM_HEADS_PADDED
+    )
     # tl.dot requires a reduction dimension of at least 16.
     BLOCK_D: tl.constexpr = max(16, triton.next_power_of_2(HEAD_DIM))
     request = tl.program_id(0)
@@ -369,8 +375,13 @@ def warmup_qsa_mqa_paged_decode(
             BLOCK_N=_DECODE_BLOCK_N,
             TILES_PER_PROG=tiles_per_program,
             STAGES=2,
-            # tuned on GB300
-            num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+            MIN_DOT_N=_DECODE_MIN_DOT_N,
+            # tuned on Xe2 (8 warps: 14.7x faster at 32K) / GB300
+            num_warps=(
+                8
+                if current_platform.is_xpu()
+                else (1 if k_cache.dtype == torch.float8_e4m3fn else 2)
+            ),
             grid=(
                 num_requests,
                 triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
@@ -403,42 +414,72 @@ def _prefill_logits(
         num_queries, logits_width
     )
 
-    # tuned on GB300
-    if k_cache.dtype == torch.float8_e4m3fn:
-        TILE_R, STAGES, num_warps = 32, 2, 8
+    # tuned on Intel Xe2 (16x16, K_TILES=32, STAGES=2, 8 warps: 6.2x faster than
+    # the (32, 64, 16, 1, 4) fallback at 32K and fits 128 KiB SLM) / GB300
+    if current_platform.is_xpu():
+        TILE_R, BLOCK_N, K_TILES, STAGES, num_warps = 16, 16, 32, 2, 8
+    elif k_cache.dtype == torch.float8_e4m3fn:
+        TILE_R, BLOCK_N, K_TILES, STAGES, num_warps = 32, 64, 16, 2, 8
     else:
-        TILE_R, STAGES, num_warps = 64, 2, 4
-    BLOCK_N = 64
-    K_TILES = 16
-    grid = (
-        page_table.shape[0],
-        triton.cdiv(min(num_queries, max_query_len), TILE_R),
-        triton.cdiv(logits_width, BLOCK_N * K_TILES),
-    )
-    _qsa_mqa_paged_prefill_kernel[grid](
-        q,
-        k_cache,
-        page_table,
-        query_start_loc,
-        visible_blocks,
-        logits,
-        *q.stride()[:-1],
-        *k_cache.stride()[:2],
-        *page_table.stride()[:-1],
-        *logits.stride()[:-1],
-        num_queries,
-        query_offset,
-        page_table.shape[1],
-        PAGE_SIZE=k_cache.shape[1],
-        NUM_HEADS=q.shape[1],
-        HEAD_DIM=q.shape[2],
-        TILE_R=TILE_R,
-        BLOCK_N=BLOCK_N,
-        K_TILES=K_TILES,
-        STAGES=STAGES,
-        num_warps=num_warps,
-    )
+        TILE_R, BLOCK_N, K_TILES, STAGES, num_warps = 64, 64, 16, 2, 4
+    from triton.runtime.errors import OutOfResources
+
+    candidates = [
+        (TILE_R, BLOCK_N, K_TILES, STAGES, num_warps),
+        (TILE_R, BLOCK_N, K_TILES, 1, num_warps),
+        (max(TILE_R // 2, 16), BLOCK_N, K_TILES, 1, num_warps),
+        (16, 32, 16, 1, 4),
+        (16, 16, 16, 1, 1),
+    ]
+    start = _PREFILL_TILING_CHOICE.get(k_cache.dtype, 0)
+    for choice in range(start, len(candidates)):
+        TILE_R, BLOCK_N, K_TILES, STAGES, num_warps = candidates[choice]
+        grid = (
+            page_table.shape[0],
+            triton.cdiv(min(num_queries, max_query_len), TILE_R),
+            triton.cdiv(logits_width, BLOCK_N * K_TILES),
+        )
+        try:
+            _qsa_mqa_paged_prefill_kernel[grid](
+                q,
+                k_cache,
+                page_table,
+                query_start_loc,
+                visible_blocks,
+                logits,
+                *q.stride()[:-1],
+                *k_cache.stride()[:2],
+                *page_table.stride()[:-1],
+                *logits.stride()[:-1],
+                num_queries,
+                query_offset,
+                page_table.shape[1],
+                PAGE_SIZE=k_cache.shape[1],
+                NUM_HEADS=q.shape[1],
+                HEAD_DIM=q.shape[2],
+                TILE_R=TILE_R,
+                BLOCK_N=BLOCK_N,
+                K_TILES=K_TILES,
+                STAGES=STAGES,
+                num_warps=num_warps,
+            )
+        except OutOfResources as e:
+            if choice == len(candidates) - 1:
+                raise
+            print(
+                f"[qsa prefill] tiling {candidates[choice]} refused ({e}); "
+                f"trying {candidates[choice + 1]}",
+                flush=True,
+            )
+            continue
+        if choice > 0 and _PREFILL_TILING_CHOICE.get(k_cache.dtype) != choice:
+            _PREFILL_TILING_CHOICE[k_cache.dtype] = choice
+            print(f"[qsa prefill] using tiling {candidates[choice]}", flush=True)
+        break
     return logits
+
+
+_PREFILL_TILING_CHOICE: dict = {}
 
 
 def expand_qsa_block_indices(
@@ -597,6 +638,18 @@ def _topk(
 ) -> None:
     # gvr_2 where it can run, else the cooperative/persistent chain.
     block_topk = token_topk // compress_ratio
+    if current_platform.is_xpu():
+        ops.top_k_per_row_decode(
+            logits,
+            1,
+            visible_blocks,
+            block_indices,
+            logits.shape[0],
+            logits.stride(0),
+            logits.stride(1),
+            block_topk,
+        )
+        return
     if use_gvr2_topk(topk_backend, block_topk, logits.shape[1]):
         _gvr2_topk(logits, visible_blocks, block_topk, block_indices, prefill)
         return
@@ -686,8 +739,13 @@ def qsa_select_paged_decode(
         BLOCK_N=_DECODE_BLOCK_N,
         TILES_PER_PROG=tiles_per_program,
         STAGES=2,
-        # tuned on GB300
-        num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+        MIN_DOT_N=_DECODE_MIN_DOT_N,
+        # tuned on Xe2 (8 warps: 14.7x faster at 32K) / GB300
+        num_warps=(
+            8
+            if current_platform.is_xpu()
+            else (1 if k_cache.dtype == torch.float8_e4m3fn else 2)
+        ),
     )
     _topk(
         logits,

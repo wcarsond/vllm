@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import os
+import sys
+from typing import Any
+
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
@@ -16,6 +20,14 @@ logger = init_logger(__name__)
 # Small inputs use all-gather to avoid all-to-all launch overhead on PCIe XPUs.
 # Above 4 MiB, sharding reduces communication volume and redundant summation.
 _BATCH_INVARIANT_GATHER_MAX_BYTES = 4 * 1024 * 1024
+# Windows: no oneCCL, so no xccl process-group backend; the process groups are
+# gloo and every card-to-card operation is relayed through host RAM. See
+# xpu_ram_relay.py. GroupCoordinator routes the pipeline hand-off through
+# send_tensor_dict/recv_tensor_dict when supports_tensor_dict is True.
+_RAM_RELAY = sys.platform == "win32"
+# with stats or tracing on, the GPU exchange is called through its Python wrapper (which counts and logs); otherwise
+# through one C++ call per layer
+_STATS_OR_TRACE = os.environ.get("VLLM_XPU_EXCHANGE_STATS") == "1" or os.environ.get("VLLM_XPU_EXCHANGE_TRACE") == "1"
 
 
 class XpuCommunicator(DeviceCommunicatorBase):
@@ -30,6 +42,38 @@ class XpuCommunicator(DeviceCommunicatorBase):
         super().__init__(
             cpu_group, device, device_group, unique_name, use_all2all=use_all2all
         )
+        # One process, two cards (v1/executor/oneproc_executor.py): all_reduce and all_gather go through the exchange
+        # both rank threads share (xpu_oneproc.pair(): both cards' kernels read and write one pinned host buffer), each
+        # followed by a hand-over of the baton; everything else uses the threaded process groups directly.
+        from . import xpu_oneproc
+
+        self._one_process = xpu_oneproc.enabled() and self.world_size == 2
+        self._oneproc = xpu_oneproc
+        self._relay_on = _RAM_RELAY and not self._one_process
+        self.supports_tensor_dict = self._relay_on
+        if self._one_process:
+            self._exchange_wanted = False
+            logger.info_once("XPU on Windows, one process: two-card all_reduce and all_gather through the shared "
+                             "in-process exchange (xpu_exchange1p)")
+        elif _RAM_RELAY:
+            from . import xpu_ram_relay
+
+            self._relay = xpu_ram_relay
+            # Two-rank all_reduce goes through shared host memory instead of gloo
+            # (xpu_shm_exchange.py): 33 us against 233 us for a 7 KB decode
+            # tensor, measured 2026-10-10. VLLM_XPU_EXCHANGE=gloo opts out.
+            # Built on first use so the collective that names the block runs in
+            # lockstep on both ranks.
+            self._exchange = None
+            # VLLM_XPU_EXCHANGE: gpu (default; GPU-timeline exchange, xpu_gpu_exchange.py),
+            # shm (host-synchronous shared-memory exchange, xpu_shm_exchange.py), gloo (relay only)
+            self._exchange_kind = os.environ.get("VLLM_XPU_EXCHANGE", "gpu").lower()
+            self._exchange_wanted = self.world_size == 2 and self._exchange_kind in ("gpu", "shm")
+            logger.info_once(
+                "XPU on Windows: card-to-card collectives relayed through host RAM "
+                "over gloo (no oneCCL on this platform)%s.",
+                f"; two-rank all_reduce through the {self._exchange_kind} exchange" if self._exchange_wanted else "",
+            )
         self.ca_comm: None = None
         if self.use_all2all:
             if self.all2all_backend in (
@@ -149,7 +193,103 @@ class XpuCommunicator(DeviceCommunicatorBase):
     def supports_sharded_sequential_sampling(self) -> bool:
         return True
 
+    def destroy(self):
+        exchange = getattr(self, "_exchange", None)
+        if exchange is not None and hasattr(exchange, "close"):
+            exchange.close()
+            self._exchange = None
+        super().destroy()
+
+    # ---- Windows RAM relay -------------------------------------------------
+    # Each method below stages through host memory on the gloo cpu_group when
+    # _RAM_RELAY is set and otherwise falls through to the xccl path.
+
+    def send(self, tensor: torch.Tensor, dst: int | None = None) -> None:
+        if not self._relay_on:
+            return super().send(tensor, dst)
+        if dst is None:
+            dst = (self.rank_in_group + 1) % self.world_size
+        self._relay.send(tensor, self.ranks[dst], self.cpu_group)
+
+    def recv(
+        self, size: torch.Size, dtype: torch.dtype, src: int | None = None
+    ) -> torch.Tensor:
+        if not self._relay_on:
+            return super().recv(size, dtype, src)
+        if src is None:
+            src = (self.rank_in_group - 1) % self.world_size
+        return self._relay.recv(size, dtype, self.ranks[src], self.cpu_group, self.device)
+
+    def send_tensor_dict(
+        self, tensor_dict: dict[str, torch.Tensor | Any], dst: int
+    ) -> None:
+        assert self._relay_on, "tensor dict fast path is the Windows relay only"
+        self._relay.send_tensor_dict(tensor_dict, self.ranks[dst], self.cpu_group)
+
+    def recv_tensor_dict(self, src: int) -> dict[str, torch.Tensor | Any]:
+        assert self._relay_on, "tensor dict fast path is the Windows relay only"
+        return self._relay.recv_tensor_dict(self.ranks[src], self.cpu_group, self.device)
+
+    def _one_process_gather(self, input_: torch.Tensor) -> torch.Tensor:
+        """(2, *input_.shape) on this card: card 0's tensor, then card 1's (the group is ranks [0, 1] in card order)."""
+        flat = self._oneproc.exchange(input_.contiguous(), 1)
+        return flat.view((2,) + tuple(input_.shape))
+
+    def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        if self._one_process:
+            if dim < 0:
+                dim += input_.dim()
+            input_size = input_.size()
+            gathered = self._one_process_gather(input_).movedim(0, dim)
+            return gathered.reshape(
+                input_size[:dim] + (self.world_size * input_size[dim],) + input_size[dim + 1 :]
+            )
+        if not self._relay_on:
+            return super().all_gather(input_, dim)
+        if dim < 0:
+            dim += input_.dim()
+        input_size = input_.size()
+        gathered = self._relay.all_gather(input_, self.world_size, self.cpu_group)
+        gathered = gathered.movedim(0, dim)
+        return gathered.reshape(
+            input_size[:dim] + (self.world_size * input_size[dim],) + input_size[dim + 1 :]
+        )
+
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+        if self._one_process:
+            return self._oneproc.exchange(input_.contiguous(), 0)
+        if _RAM_RELAY:
+            if self._exchange_wanted:
+                if self._exchange is None:
+                    if self._exchange_kind == "gpu":
+                        from .xpu_gpu_exchange import GpuExchange
+
+                        self._exchange = GpuExchange(
+                            self.rank_in_group, self.world_size, self.cpu_group, self.device
+                        )
+                    else:
+                        from .xpu_shm_exchange import ShmExchange
+
+                        self._exchange = ShmExchange(
+                            self.rank_in_group, self.world_size, self.cpu_group, self.device
+                        )
+                if self._exchange_kind == "gpu":
+                    # in place: GroupCoordinator.all_reduce documents that the input may be modified and the
+                    # return value is the output; the clone was one more Python op and kernel per layer. One C++ call
+                    # decides whether it takes the tensor (dtype, size, layout) - False means fall back below.
+                    if _STATS_OR_TRACE:
+                        if self._exchange.accepts(input_):
+                            return self._exchange.all_reduce(input_)
+                    else:
+                        out = self._exchange.try_all_reduce(input_)
+                        if out is not None:
+                            return out
+                else:
+                    nbytes = input_.numel() * input_.element_size()
+                    if nbytes <= self._exchange.slot_bytes:
+                        return self._exchange.all_reduce(input_.clone())
+                # larger than a slot (a very long prefill chunk) or an odd dtype: the gloo relay still works
+            return self._relay.all_reduce(input_, self.cpu_group)
         if envs.VLLM_BATCH_INVARIANT:
             # XCCL changes its reduction order with message size. Both paths
             # accumulate in rank order, independent of the token batch.
@@ -178,6 +318,11 @@ class XpuCommunicator(DeviceCommunicatorBase):
 
         assert input_tensor.shape[0] % world_size == 0
         chunk_size = input_tensor.shape[0] // world_size
+        if self._relay_on:
+            output = self._relay.reduce_scatter(
+                input_tensor, chunk_size, world_size, self.cpu_group
+            )
+            return output.movedim(0, dim).contiguous()
         output_shape = (chunk_size,) + input_tensor.shape[1:]
 
         if envs.VLLM_BATCH_INVARIANT:
@@ -337,12 +482,17 @@ class XpuCommunicator(DeviceCommunicatorBase):
         # For xpu path, gather doesn't work properly together with ray
         # cluster so we use all_gather instead for now.
         input_size = input_.size()
-        # Allocate output tensor.
-        output_tensor = torch.empty(
-            (self.world_size,) + input_size, dtype=input_.dtype, device=input_.device
-        )
-        # All-gather.
-        dist.all_gather_single(output_tensor, input_, group=self.device_group)
+        if self._one_process:
+            output_tensor = self._one_process_gather(input_)
+        elif self._relay_on:
+            output_tensor = self._relay.all_gather(input_, self.world_size, self.cpu_group)
+        else:
+            # Allocate output tensor.
+            output_tensor = torch.empty(
+                (self.world_size,) + input_size, dtype=input_.dtype, device=input_.device
+            )
+            # All-gather.
+            dist.all_gather_single(output_tensor, input_, group=self.device_group)
         if self.rank_in_group == dst:
             # Reshape
             output_tensor = output_tensor.movedim(0, dim)
@@ -356,6 +506,9 @@ class XpuCommunicator(DeviceCommunicatorBase):
         return output_tensor
 
     def broadcast(self, input_: torch.Tensor, src: int = 0) -> None:
+        if self._relay_on:
+            self._relay.broadcast(input_, self.ranks[src], self.cpu_group)
+            return
         dist.broadcast(input_, src=src, group=self.device_group)
 
     def dispatch_router_logits(

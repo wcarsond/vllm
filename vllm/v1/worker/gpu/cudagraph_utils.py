@@ -609,7 +609,16 @@ class CudaGraphManager:
         # cannot see. Without this, replay could overwrite static buffers
         # while those copies are still in flight.
         get_offloader().sync_prev_onload()
+        # one process, two cards (Windows XPU): as in compilation/cuda_graph.py - hand over before the replay so both
+        # cards start together, and after it because the graph holds exchanges Python never sees
+        from vllm.distributed.device_communicators import xpu_oneproc
+
+        one_process = xpu_oneproc.enabled()
+        if one_process and xpu_oneproc.ALIGN_REPLAYS:
+            xpu_oneproc.yield_baton()
         self.graphs[desc].replay()
+        if one_process:
+            xpu_oneproc.yield_baton()
 
     def init_breakable_cg_runner(
         self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None
@@ -1036,10 +1045,20 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
     # pool and then discarded would drop its use_count to 0, tripping the c10
     # allocator's create_or_incref_pool assert when the real capture reuses
     # that pool ("use_count > 0 INTERNAL ASSERT FAILED").
+    from vllm.distributed.device_communicators import xpu_oneproc
+
     platform_cls = type(current_platform)
+    oneproc_rank = xpu_oneproc.current_rank() if xpu_oneproc.enabled() else None
     saved_global_pool = platform_cls._global_graph_pool
     throwaway_pool = current_platform.graph_pool_handle()
-    platform_cls._global_graph_pool = throwaway_pool
+    if oneproc_rank is not None:
+        tp_map = platform_cls.__dict__.get("_oneproc_throwaway_pools")
+        if tp_map is None:
+            tp_map = {}
+            platform_cls._oneproc_throwaway_pools = tp_map
+        tp_map[oneproc_rank] = throwaway_pool
+    else:
+        platform_cls._global_graph_pool = throwaway_pool
 
     try:
         with set_current_vllm_config(runner.vllm_config):
@@ -1108,7 +1127,12 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             del manager
             _teardown_profiling_state(runner)
     finally:
-        platform_cls._global_graph_pool = saved_global_pool
+        if oneproc_rank is not None:
+            tp_map = platform_cls.__dict__.get("_oneproc_throwaway_pools")
+            if tp_map is not None:
+                tp_map.pop(oneproc_rank, None)
+        else:
+            platform_cls._global_graph_pool = saved_global_pool
 
 
 def _extrapolate_full_graph_memory(mem_samples: list[int], total_graphs: int) -> int:

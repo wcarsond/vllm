@@ -16,7 +16,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
-from multiprocessing.connection import Connection
+from multiprocessing.connection import _ConnectionBase
 from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Lock as LockType
 from threading import Thread
@@ -708,8 +708,10 @@ class UnreadyWorkerProcHandle:
 
     proc: BaseProcess
     rank: int
-    ready_pipe: Connection
-    death_writer: Connection | None = None
+    # _ConnectionBase: Connection on Unix, PipeConnection on Windows (dataclass
+    # annotations are evaluated at class creation, so the name must exist here).
+    ready_pipe: _ConnectionBase
+    death_writer: _ConnectionBase | None = None
 
 
 @dataclass(slots=True)
@@ -722,7 +724,7 @@ class WorkerProcHandle:
     # the peer worker process i writes to MQ
     # `peer_worker_response_mqs[i]`
     peer_worker_response_mqs: list[MessageQueue | None]
-    death_writer: Connection | None = None
+    death_writer: _ConnectionBase | None = None
 
     @classmethod
     def from_unready_handle(
@@ -928,13 +930,20 @@ class WorkerProc:
         )
 
         pipes = {handle.ready_pipe: handle for handle in unready_proc_handles}
+        # Per-pipe count of EOFs seen while the owning process was still alive (Windows;
+        # see the EOFError handler below). Budget is generous because the retry only
+        # happens while the worker is provably running.
+        spurious: dict[_ConnectionBase, int] = {}
+        _MAX_SPURIOUS_EOF = 2000
         ready_proc_handles: list[WorkerProcHandle | None] = [None] * len(
             unready_proc_handles
         )
         while pipes:
             ready = multiprocessing.connection.wait(pipes.keys())
             for pipe in ready:
-                assert isinstance(pipe, Connection)
+                # Connection on Unix, PipeConnection on Windows; both derive
+                # from _ConnectionBase.
+                assert isinstance(pipe, _ConnectionBase)
                 try:
                     # Wait until the WorkerProc is ready.
                     unready_proc_handle = pipes.pop(pipe)
@@ -947,12 +956,68 @@ class WorkerProc:
                         response, unready_proc_handle
                     )
                 except EOFError:
+                    # EOF on the ready pipe normally means the worker died before it could
+                    # say READY. Check that it actually did, because on Windows it can lie.
+                    #
+                    # 2026-10-11, loading a 72B AWQ checkpoint with tensor_parallel_size=2:
+                    # ten seconds into loading (shard 4 of 11) this pipe reported EOF while
+                    # the worker was alive and still loading. The executor then tore down
+                    # two healthy workers, which looked exactly like a silent crash: no
+                    # traceback, no exit code, nothing in the Windows event log. It only
+                    # reproduces with a long load and more than one worker, so smaller
+                    # models hid it.
+                    #
+                    # If the process is alive, treat the EOF as spurious, put the pipe back
+                    # and keep waiting. A worker that really is gone has an exit code, and
+                    # a genuinely dead pipe re-EOFs immediately, so the retry budget below
+                    # keeps that from spinning.
+                    code = unready_proc_handle.proc.exitcode
+                    if code is None:
+                        spurious[pipe] = spurious.get(pipe, 0) + 1
+                        if spurious[pipe] <= _MAX_SPURIOUS_EOF:
+                            logger.warning(
+                                "WorkerProc rank %d: ready pipe reported EOF but the "
+                                "process is alive; still loading. Ignoring (%d/%d).",
+                                unready_proc_handle.rank,
+                                spurious[pipe],
+                                _MAX_SPURIOUS_EOF,
+                            )
+                            pipes[pipe] = unready_proc_handle
+                            time.sleep(0.5)
+                            continue
+                        logger.error(
+                            "WorkerProc rank %d: ready pipe gave EOF %d times while the "
+                            "process stayed alive; giving up on it.",
+                            unready_proc_handle.rank,
+                            spurious[pipe],
+                        )
+                    else:
+                        # A real death. Windows encodes the cause in the exit code:
+                        # 0xC0000005 access violation, 0xC0000006 in-page error,
+                        # 0xC0000409 fast-fail, 0xC0000017 out of memory.
+                        detail = f"exit code {code}"
+                        if code < 0:
+                            detail += f" (signal {-code})"
+                        else:
+                            detail += f" (0x{code & 0xFFFFFFFF:08X})"
+                        logger.error(
+                            "WorkerProc rank %d died before signalling READY: %s. No "
+                            "traceback above means it was killed rather than raising.",
+                            unready_proc_handle.rank,
+                            detail,
+                        )
                     e.__suppress_context__ = True
                     raise e from None
 
                 finally:
-                    # Close connection.
-                    pipe.close()
+                    # Close the connection unless we deliberately put it back to keep
+                    # waiting on it (the spurious-EOF path above). `finally` runs on
+                    # `continue` too, so closing unconditionally here would shut the pipe
+                    # we just re-queued and the next wait() would raise
+                    # "OSError: handle is closed" (2026-10-11, caught on the first run
+                    # of the retry).
+                    if pipe not in pipes:
+                        pipe.close()
 
         return cast(list[WorkerProcHandle], ready_proc_handles)
 
@@ -992,6 +1057,51 @@ class WorkerProc:
             daemon=True,
             name="DeathPipeMonitor",
         ).start()
+
+    @staticmethod
+    def _hard_exit_if_windows_xpu() -> None:
+        """End a Windows XPU worker without running DLL unload handlers.
+
+        A normal exit (ExitProcess) runs every loaded DLL's detach code after
+        the interpreter is gone. The attention kernel library
+        (attn_kernels_xe_2.dll) destroys a static SYCL device there; the Intel
+        OpenCL runtime that device was created on spins forever releasing its
+        context (a SwitchToThread loop in igdrcl64.dll), and Windows leaves the
+        process marked exited with one thread at 100% CPU that no kill reaches
+        until a reboot (2026-10-11, every finished tensor-split run; stacks in
+        probe/thread-stack.cpp). By this point the worker has torn down its
+        state and the kernel driver reclaims card memory on termination, so
+        end the process the way the executor ends a worker it kills:
+        TerminateProcess. Single-process engines never see the hang because
+        the parent terminates the EngineCore the same way.
+        """
+        import sys
+
+        if sys.platform != "win32":
+            return
+        from vllm.platforms import current_platform
+
+        if not current_platform.is_xpu():
+            return
+        import ctypes
+        import logging
+
+        logger.info(
+            "Windows XPU worker: shutdown complete, ending the process with "
+            "TerminateProcess (DLL unload handlers hang in the OpenCL runtime)"
+        )
+        for name in ("vllm", ""):
+            for handler in logging.getLogger(name).handlers:
+                try:
+                    handler.flush()
+                except Exception:  # noqa: BLE001
+                    pass
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:  # noqa: BLE001
+                pass
+        ctypes.windll.kernel32.TerminateProcess(ctypes.c_void_p(-1), 0)
 
     @staticmethod
     def worker_main(*args, **kwargs):
@@ -1124,6 +1234,7 @@ class WorkerProc:
             # Clean up once worker exits busy loop
             if worker is not None:
                 worker.shutdown()
+            WorkerProc._hard_exit_if_windows_xpu()
 
     class ResponseStatus(Enum):
         SUCCESS = auto()

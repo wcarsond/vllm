@@ -5,7 +5,11 @@
 from __future__ import annotations
 
 import ctypes
-import fcntl
+
+try:
+    import fcntl
+except ImportError:  # Windows XPU port (2026-12-12): no fcntl there; memfd storage is Linux-only and unused
+    fcntl = None  # type: ignore[assignment]
 import mmap
 import os
 import weakref

@@ -59,6 +59,12 @@ def _maybe_dequant(tile):
 
 
 @lru_cache(maxsize=1)
+def fp8_kv_view_is_native() -> bool:
+    """True where Triton loads the FP8 cache as e4m3 (sm_89+, Intel XPU)."""
+    return current_platform.is_xpu() or current_platform.has_device_capability(89)
+
+
+@lru_cache(maxsize=1)
 def _is_sm80() -> bool:
     """True on sm_80 (A100/A30): selects the wide FP8 byte-decode tiles."""
     return current_platform.get_device_capability() == (8, 0)
@@ -632,6 +638,22 @@ def _select_sm100_config(
     return 64, 1, 2
 
 
+def _select_xpu_config(base_programs: int) -> tuple[int, int, int]:
+    """(block_n, target_splits, num_warps) tuned on Intel Xe2 (Arc Pro B65/B60).
+
+    Xe2's 16-wide XMX DPAS subgroup and 256-GRF register file avoid register
+    spilling at BLOCK_N=16, num_warps=8: 22.3x faster at R=2048 prefill
+    (869.8 ms -> 39.0 ms), 6.3x at R=4 MTP verify, and 5.2x at R=1 decode.
+    """
+    if base_programs <= 2:
+        return 16, 32, 8
+    if base_programs <= 16:
+        return 16, 16, 8
+    if base_programs <= 128:
+        return 16, 4, 8
+    return 16, 1, 8
+
+
 def _select_config(
     num_rows: int,
     num_kv_heads: int,
@@ -649,7 +671,9 @@ def _select_config(
     _select_sm100_config.
     """
     base_programs = num_rows * num_kv_heads
-    if _is_sm120():
+    if current_platform.is_xpu():
+        BLOCK_N, target_splits, num_warps = _select_xpu_config(base_programs)
+    elif _is_sm120():
         BLOCK_N, target_splits, num_warps = _select_sm120_config(
             base_programs, use_prefill_config, is_fp8
         )
@@ -833,7 +857,7 @@ def _qsa_sparse_paged_splitk(
     """The split-K kernel (and merge) at _select_config's config."""
     is_fp8 = k_cache.dtype != torch.bfloat16
     group_size = q.shape[1] // k_cache.shape[2]
-    block_m = triton.next_power_of_2(group_size)
+    block_m = max(16, triton.next_power_of_2(group_size))
     physical_indices = valid_counts is not None
     if valid_counts is None:
         valid_counts = indices[:, -1]
@@ -950,11 +974,7 @@ def warmup_qsa_sparse_paged_attention(
     # An fp8 cache is allocated as uint8 storage; warm the dtype the impl hands
     # over: an e4m3 view on sm_89+, the raw bytes below.
     is_fp8 = kv_cache.dtype == torch.uint8
-    fp8_dtype = (
-        torch.float8_e4m3fn
-        if current_platform.has_device_capability(89)
-        else torch.uint8
-    )
+    fp8_dtype = torch.float8_e4m3fn if fp8_kv_view_is_native() else torch.uint8
     cache_dtype = fp8_dtype if is_fp8 else key_cache.dtype
     # physical_indices=True (HiSparse) bypasses block_table and stays on split-K.
     if not physical_indices and qsa_fp8.use_fp8_decode_kernel(1, cache_dtype):
@@ -966,7 +986,7 @@ def warmup_qsa_sparse_paged_attention(
         )
     num_kv_heads = key_cache.shape[2]
     group_size = num_query_heads // num_kv_heads
-    block_m = triton.next_power_of_2(group_size)
+    block_m = max(16, triton.next_power_of_2(group_size))
 
     # Every config the dispatch can pick for this group size.
     profiles = {
@@ -1117,8 +1137,8 @@ def qsa_store_cache_rows(
     rows: torch.Tensor,
 ) -> None:
     """Store fixed-width rows in a QSA cache without boolean indexing."""
-    if not cache.is_cuda or not HAS_TRITON:
-        raise RuntimeError("QSA CUDA cache stores require Triton")
+    if cache.device.type not in ("cuda", "xpu") or not HAS_TRITON:
+        raise RuntimeError("QSA cache stores require a CUDA or XPU device and Triton")
     if cache.ndim != 4 or cache.shape[2] != 1:
         raise ValueError("QSA cache must be [pages, page_size, 1, width]")
     if not all(cache.shape):
@@ -1162,8 +1182,8 @@ def qsa_compress_groups_with_ratio(
     rope_cache: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pool completed groups from the compressor-state ring and raw token rows."""
-    if not raw_keys.is_cuda or not HAS_TRITON:
-        raise RuntimeError("QSA CUDA compression requires Triton")
+    if raw_keys.device.type not in ("cuda", "xpu") or not HAS_TRITON:
+        raise RuntimeError("QSA compression requires a CUDA or XPU device and Triton")
     rows = token_to_req.numel()
     if compress_ratio <= 0:
         raise ValueError("QSA compression ratio must be positive")

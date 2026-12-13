@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
+import sys
 
 import torch
 
@@ -46,7 +47,167 @@ class XPUWorker(Worker):
         with set_current_vllm_config(self.vllm_config):
             return super().get_kv_cache_layer_configs()
 
+    @staticmethod
+    def _apply_working_set_ceiling() -> None:
+        """VLLM_XPU_WS_LIMIT_GB=<n>: hard-cap this worker's resident pages at n GiB (Windows).
+
+        The concurrent-load fault (0xC0000005 in the driver, 2026-10-11) needs two
+        tensor-parallel workers each streaming a checkpoint through host memory beside a
+        nearly full card on a 32 GB box; the driver's counters show nothing spilled from
+        the cards, so the pressure is on the host. Releasing the file pages between shards
+        helped one load in three - not a fix, because within a shard the mapping is
+        resident again at once. This is the continuous form of the same idea (Carson:
+        "dial back ... to just barely not make paging files"): a working-set ceiling the
+        OS enforces every instant, so a worker never holds more than n GiB of resident
+        pages no matter how fast it reads. Off unless the variable is set.
+        """
+        import ctypes
+        import sys
+
+        gb = os.environ.get("VLLM_XPU_WS_LIMIT_GB")
+        if sys.platform != "win32" or not gb:
+            return
+        k32 = ctypes.windll.kernel32
+        QUOTA_LIMITS_HARDWS_MIN_DISABLE = 0x2
+        QUOTA_LIMITS_HARDWS_MAX_ENABLE = 0x4
+        max_bytes = ctypes.c_size_t(int(float(gb) * (1 << 30)))
+        min_bytes = ctypes.c_size_t(64 << 20)
+        ok = k32.SetProcessWorkingSetSizeEx(
+            k32.GetCurrentProcess(), min_bytes, max_bytes,
+            QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE)
+        logger.info(
+            "Windows XPU: hard working-set ceiling %s GiB -> %s",
+            gb, "set" if ok else f"FAILED ({ctypes.get_last_error()})")
+
+    def load_model(self, *args, **kwargs) -> None:
+        """Load weights one worker at a time on Windows.
+
+        Two processes copying large amounts of host memory to their own cards at the same
+        time kill one of themselves with an access violation (0xC0000005) on this driver.
+        Reproduced with no vLLM in it at all (probe/mmap-readers.input.py, 2026-10-11):
+        two processes, one card each, reading a 41.6 GB checkpoint and copying every
+        tensor across. One process doing the identical work is fine; two processes reading
+        the same files WITHOUT the device copies are fine; copying from ordinary heap
+        memory instead of a file mapping fails just the same. So it is the concurrency of
+        the host-to-device traffic, not the mapping, the files, or the volume.
+
+        It needs a model big enough for the two loads to overlap for long enough, which is
+        why Qwen2.5-72B-AWQ (39 GB) hits it every time and smaller models never did.
+
+        Serializing the load costs wall-clock time on a cold start and nothing else. A
+        named mutex is used rather than the executor's `shared_worker_lock` because that
+        lock is consumed by the multimodal cache before the worker object exists.
+        """
+        import sys
+
+        # VLLM_XPU_NO_LOAD_LOCK=1 turns the serialization off, to reproduce the fault on
+        # purpose while the mechanism is still open.
+        # Since 2026-10-11 19:10 the default is the parallel load with a private copy per tensor
+        # (weight_utils._xpu_private_copy_wanted). This serialized load is the fallback, opt-in
+        # with VLLM_XPU_LOAD_LOCK=1; VLLM_XPU_NO_LOAD_LOCK is kept for the old scripts.
+        if (sys.platform != "win32" or os.environ.get("VLLM_XPU_LOAD_LOCK") != "1"
+                or os.environ.get("VLLM_XPU_NO_LOAD_LOCK") == "1"):
+            return super().load_model(*args, **kwargs)
+
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        handle = k32.CreateMutexW(None, False, "Local\\vllm-xpu-weight-load")
+        if not handle:
+            logger.warning(
+                "Windows XPU: could not create the weight-loading mutex (%s); loading "
+                "concurrently, which can crash a worker with 0xC0000005",
+                ctypes.get_last_error(),
+            )
+            return super().load_model(*args, **kwargs)
+        # 0xFFFFFFFF = INFINITE. 0x80 = WAIT_ABANDONED, i.e. a previous holder died while
+        # holding it; we still own it now, so carry on.
+        waited = k32.WaitForSingleObject(handle, 0xFFFFFFFF)
+        if waited == 0x80:
+            logger.warning(
+                "Windows XPU: the previous holder of the weight-loading mutex died; "
+                "continuing."
+            )
+        try:
+            logger.info_once(
+                "Windows XPU: loading weights under a cross-worker lock (concurrent "
+                "host-to-device copies fault this driver; see xpu_worker.load_model)"
+            )
+            torch.xpu.reset_peak_memory_stats()
+            return super().load_model(*args, **kwargs)
+        finally:
+            # Does loading actually overflow the card? The standalone reproducer only
+            # faults once it retains past the card into system memory, but a worker here
+            # holds well under the card's capacity, so either a transient peak crosses
+            # the line or that recipe does not describe this case. Measure it rather than
+            # assume (2026-10-11 17:15, Carson's look-ahead-carry idea depends on it).
+            try:
+                peak = torch.xpu.max_memory_allocated() / 2**30
+                total = torch.xpu.get_device_properties(
+                    self.device).total_memory / 2**30
+                logger.info(
+                    "Windows XPU rank %s: peak device allocation during load %.2f GiB "
+                    "of %.2f GiB on the card (%.0f%%)",
+                    getattr(self, "rank", "?"), peak, total, 100.0 * peak / total,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            k32.ReleaseMutex(handle)
+            k32.CloseHandle(handle)
+
     def init_device(self):
+        self._apply_working_set_ceiling()
+        # 15:52: say out loud what this worker actually inherited. Every reproduction of
+        # the concurrent-copy access violation outside vLLM needs ZE_AFFINITY_MASK set,
+        # and the claim "vLLM does not set it" was read off the source rather than
+        # measured. A value leaking in from a shell or an earlier script would make one
+        # bug out of what currently looks like two.
+        import os as _os
+        import sys as _sys
+
+        if _sys.platform == "win32":
+            logger.info(
+                "Windows XPU worker rank %s: ZE_AFFINITY_MASK=%r, "
+                "ONEAPI_DEVICE_SELECTOR=%r, visible devices=%s",
+                getattr(self, "rank", "?"),
+                _os.environ.get("ZE_AFFINITY_MASK"),
+                _os.environ.get("ONEAPI_DEVICE_SELECTOR"),
+                torch.xpu.device_count(),
+            )
+
+        # Windows: give every worker its own Triton cache directory.
+        #
+        # Triton compiles a kernel into a shared cache (~/.triton/cache/<hash>/) and publishes each
+        # artifact by writing a temporary file and renaming it into place. On POSIX that rename is
+        # atomic and two processes compiling the same kernel simply race harmlessly. On Windows a
+        # rename onto an existing, open file raises PermissionError, so two workers compiling the
+        # SAME kernel at the SAME moment kill one of each other. With eager execution the model's
+        # own Triton kernels (not Inductor's - compiler_interface.py already per-ranks those) go
+        # straight to the default directory, so tensor parallel hits this whenever both ranks reach
+        # a new kernel together, which is exactly what two symmetric ranks do.
+        #
+        # Seen 2026-10-11 14:30 on Qwen3.5-27B, whose Gated DeltaNet layers compile Triton kernels
+        # at load: "PermissionError: [Errno 13] Permission denied: ...\\_fused_post_conv_kernel.json"
+        # from rank 1 while rank 0 wrote the same file. Per-rank directories cost one recompile per
+        # rank on a cold cache and remove the race entirely.
+        # One process, two cards: the environment is shared by both rank threads and only one runs at a time, so one
+        # cache is both safe and right (a per-rank variable would just be overwritten by the other rank).
+        from vllm.distributed.device_communicators import xpu_oneproc
+
+        if sys.platform == "win32" and not xpu_oneproc.enabled():
+            base = os.environ.get("TRITON_CACHE_DIR") or os.path.join(
+                os.path.expanduser("~"), ".triton", "cache"
+            )
+            if not base.endswith(f"rank{self.rank}"):
+                per_rank = os.path.join(base, f"rank{self.rank}")
+                os.makedirs(per_rank, exist_ok=True)
+                os.environ["TRITON_CACHE_DIR"] = per_rank
+                logger.info_once(
+                    "Windows XPU: per-rank Triton cache at %s (a shared cache races on "
+                    "Windows renames; see xpu_worker.init_device)",
+                    per_rank,
+                )
+
         # In DP mode, XPU workers see all visible devices.
         # Offset local_rank by the local DP shard.
         parallel_config = self.parallel_config
@@ -199,6 +360,13 @@ class XPUWorker(Worker):
             and torch.distributed.is_xccl_available()
         ):
             torch.distributed.all_reduce(torch.zeros(1).xpu())
+
+        # VLLM_XPU_DETERMINISTIC=1: torch's deterministic algorithms (warn only where an op has none). A 28-layer step
+        # of norm + oneDNN matmuls differed from itself in the last bf16 bit in 6-8 runs of 100, eager or graph replay,
+        # and in 0 of 100 with this on (probe/graph-determinism, 2026-10-13 18:48): an order-dependent sum, not a race.
+        if os.environ.get("VLLM_XPU_DETERMINISTIC") == "1":
+            torch.use_deterministic_algorithms(True, warn_only=True)
+            logger.info_once("Windows XPU: deterministic algorithms on (VLLM_XPU_DETERMINISTIC=1)")
 
         # Set random seed.
         set_random_seed(self.model_config.seed)
