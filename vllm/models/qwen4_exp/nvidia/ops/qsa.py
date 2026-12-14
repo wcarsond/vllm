@@ -379,7 +379,7 @@ def _store_qsa_rows_kernel(
     dims = tl.arange(0, BLOCK_D)
     slot = tl.load(slots_ptr + row)
     valid = (row < num_rows) & (slot >= 0) & (slot < num_blocks * PAGE_SIZE)
-    block = tl.maximum(slot, 0) // PAGE_SIZE
+    block = (tl.maximum(slot, 0) // PAGE_SIZE).to(tl.int64)
     token = tl.maximum(slot, 0) % PAGE_SIZE
     values = tl.load(
         rows_ptr + row * stride_rows_row + dims * stride_rows_dim,
