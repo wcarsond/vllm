@@ -83,10 +83,10 @@ def _norm_rope(
 @triton.jit
 def _to_dst_dtype(x, dst, scale):
     """Round to BF16 like the unfused path, then scale for an FP8 destination."""
-    out_ty = dst.dtype.element_ty
+    out_ty: tl.constexpr = dst.dtype.element_ty
     x = x.to(tl.bfloat16)
-    if out_ty == tl.float8e4nv:
-        x = x.to(tl.float32) / scale
+    if tl.constexpr(out_ty == tl.float8e4nv):
+        x = tl.minimum(tl.maximum(x.to(tl.float32) / scale, -448.0), 448.0)
     return x.to(out_ty)
 
 
