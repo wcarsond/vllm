@@ -374,11 +374,11 @@ def warmup_qsa_mqa_paged_decode(
             DECODE_QUERY_LEN=decode_query_len,
             BLOCK_N=_DECODE_BLOCK_N,
             TILES_PER_PROG=tiles_per_program,
-            STAGES=2,
+            STAGES=1 if current_platform.is_xpu() else 2,
             MIN_DOT_N=_DECODE_MIN_DOT_N,
-            # tuned on Xe2 (8 warps: 14.7x faster at 32K) / GB300
+            # Xe2: single subgroup per workgroup (num_warps=1) avoids cross-subgroup SLM hazards
             num_warps=(
-                8
+                1
                 if current_platform.is_xpu()
                 else (1 if k_cache.dtype == torch.float8_e4m3fn else 2)
             ),
@@ -414,10 +414,10 @@ def _prefill_logits(
         num_queries, logits_width
     )
 
-    # tuned on Intel Xe2 (16x16, K_TILES=32, STAGES=2, 8 warps: 6.2x faster than
-    # the (32, 64, 16, 1, 4) fallback at 32K and fits 128 KiB SLM) / GB300
+    # Intel Xe2: single-subgroup (8, 16, 16, 1, 1) on BF16/FP16 XMX DPAS fits
+    # within 128 KiB SLM for all head counts (4..32) with zero cross-subgroup SLM traffic.
     if current_platform.is_xpu():
-        TILE_R, BLOCK_N, K_TILES, STAGES, num_warps = 16, 16, 32, 2, 8
+        TILE_R, BLOCK_N, K_TILES, STAGES, num_warps = 8, 16, 16, 1, 1
     elif k_cache.dtype == torch.float8_e4m3fn:
         TILE_R, BLOCK_N, K_TILES, STAGES, num_warps = 32, 64, 16, 2, 8
     else:
@@ -738,11 +738,11 @@ def qsa_select_paged_decode(
         DECODE_QUERY_LEN=decode_query_len,
         BLOCK_N=_DECODE_BLOCK_N,
         TILES_PER_PROG=tiles_per_program,
-        STAGES=2,
+        STAGES=1 if current_platform.is_xpu() else 2,
         MIN_DOT_N=_DECODE_MIN_DOT_N,
-        # tuned on Xe2 (8 warps: 14.7x faster at 32K) / GB300
+        # Xe2: single subgroup per workgroup (num_warps=1) avoids cross-subgroup SLM hazards
         num_warps=(
-            8
+            1
             if current_platform.is_xpu()
             else (1 if k_cache.dtype == torch.float8_e4m3fn else 2)
         ),

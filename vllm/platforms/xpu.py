@@ -40,6 +40,19 @@ else:
 
 logger = init_logger(__name__)
 
+# On Windows Level-Zero (e.g. Session 0 services without OpenCL ICD), triton-xpu
+# requires ocloc.exe on PATH or TRITON_INTEL_DEVICE_EXTENSIONS to detect Xe2 XMX
+# DPAS, 2D block I/O, and hardware BF16 conversion; without them check_extension
+# silently returns False and falls back to emulated FP32 dot in SLM.
+if sys.platform == "win32":
+    _ocloc_bin = r"C:\Program Files (x86)\Intel\oneAPI\ocloc\latest\bin"
+    if os.path.isdir(_ocloc_bin) and _ocloc_bin.lower() not in os.environ.get("PATH", "").lower():
+        os.environ["PATH"] = _ocloc_bin + os.pathsep + os.environ.get("PATH", "")
+    os.environ.setdefault(
+        "TRITON_INTEL_DEVICE_EXTENSIONS",
+        "cl_intel_subgroup_matrix_multiply_accumulate cl_intel_subgroup_2d_block_io cl_intel_bfloat16_conversions",
+    )
+
 # On XPU, FLASH_ATTN_MLA resolves to the XPU-specific subclass everywhere
 # (get_path()/get_class()), not only in the platform's backend selection.
 register_backend(

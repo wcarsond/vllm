@@ -24,7 +24,7 @@ def _is_sm120() -> bool:
 
 @triton.jit
 def _maybe_dequant(tile):
-    if tile.dtype == tl.uint8:
+    if tl.constexpr(tile.dtype == tl.uint8):
         # e4m3 bytes below sm_89 (no Triton fp8e4nv pointer type): sign to bit
         # 15, exp+mantissa to bits 13..7 gives the fp16 of x * 2^-8. Exact for
         # every finite code; the two NaN codes decode to +-480 after the host
@@ -52,7 +52,7 @@ def _maybe_dequant(tile):
             is_pure=True,
             pack=4,
         )
-    elif tile.dtype == tl.float8e4nv:
+    elif tl.constexpr(tile.dtype == tl.float8e4nv):
         return tile.to(tl.float16)
     else:
         return tile
@@ -126,6 +126,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     PHYSICAL_BLOCK_STRIDE: tl.constexpr,
+    IS_XPU: tl.constexpr = False,
     launch_pdl: tl.constexpr = False,
 ) -> None:
     row = tl.program_id(0)
@@ -151,8 +152,11 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         mask=head_offsets[:, None] < GROUP_SIZE,
         other=0.0,
     )
-    # Below sm_89 (raw e4m3 bytes) there is no FP8 MMA: upcast Q to fp16 once.
-    if query.dtype == tl.uint8:
+    # Below sm_89 (raw e4m3 bytes) and on Intel Xe2 (no native e4m3 DPAS)
+    # upcast FP8 Q to fp16 once.
+    if tl.constexpr(
+        query.dtype == tl.uint8 or (IS_XPU and query.dtype == tl.float8e4nv)
+    ):
         query = _maybe_dequant(query)
 
     max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
@@ -206,7 +210,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         # sm_90/sm_100 have FP8 MMAs only via wgmma/tcgen05, whose tiles are
         # larger than BLOCK_M here, so Triton upcasts both to fp16 (exact).
         # Below sm_89, dequant K to fp16 to match the upcast Q.
-        if keys.dtype != query.dtype:
+        if tl.constexpr(keys.dtype != query.dtype):
             keys = _maybe_dequant(keys)
         values = tl.load(
             v_cache_ptr
@@ -641,17 +645,16 @@ def _select_sm100_config(
 def _select_xpu_config(base_programs: int) -> tuple[int, int, int]:
     """(block_n, target_splits, num_warps) tuned on Intel Xe2 (Arc Pro B65/B60).
 
-    Xe2's 16-wide XMX DPAS subgroup and 256-GRF register file avoid register
-    spilling at BLOCK_N=16, num_warps=8: 22.3x faster at R=2048 prefill
-    (869.8 ms -> 39.0 ms), 6.3x at R=4 MTP verify, and 5.2x at R=1 decode.
+    Uses single-subgroup workgroups (num_warps=1, BLOCK_N=16) on Xe2 BF16 XMX
+    DPAS across all batch sizes: 24 KiB SLM/CTA maximizes occupancy while
+    keeping every SLM store/load on the same hardware EU thread (eliminating
+    cross-subgroup SLM barrier hazards in triton-xpu).
     """
-    if base_programs <= 2:
-        return 16, 32, 8
     if base_programs <= 16:
-        return 16, 16, 8
-    if base_programs <= 128:
-        return 16, 4, 8
-    return 16, 1, 8
+        return 16, 32, 1
+    if base_programs <= 256:
+        return 16, 4, 1
+    return 16, 1, 1
 
 
 def _select_config(
@@ -932,8 +935,9 @@ def _qsa_sparse_paged_splitk(
         PHYSICAL_BLOCK_STRIDE=k_cache.stride(0) // k_cache.stride(1)
         if physical_indices
         else 0,
+        IS_XPU=current_platform.is_xpu(),
         num_warps=partial_warps,
-        num_stages=2,
+        num_stages=1 if current_platform.is_xpu() else 2,
         launch_pdl=use_pdl,
     )
     if num_splits == 1:
@@ -1102,8 +1106,9 @@ def warmup_qsa_sparse_paged_attention(
             PHYSICAL_BLOCK_STRIDE=key_cache.stride(0) // key_cache.stride(1)
             if physical_indices
             else 0,
+            IS_XPU=current_platform.is_xpu(),
             num_warps=warps,
-            num_stages=2,
+            num_stages=1 if current_platform.is_xpu() else 2,
             launch_pdl=use_pdl,
             grid=(num_rows, num_kv_heads, num_splits),
         )

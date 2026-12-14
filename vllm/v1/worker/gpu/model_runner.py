@@ -2331,6 +2331,39 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             hidden_states, input_batch, grammar_output
         )
 
+        # Keep TP ranks 100% lockstep on accepted/rejected counts and sampled tokens
+        # under Windows OneProcExecutor even if fused RNG or 1-ULP rounding differs.
+        if current_platform.is_xpu() and self.parallel_config.tensor_parallel_size > 1:
+            from vllm.distributed.device_communicators import xpu_oneproc
+
+            if (
+                xpu_oneproc.enabled()
+                and xpu_oneproc.BATON is not None
+                and all(xpu_oneproc.BATON.active)
+                and sampler_output.sampled_token_ids.numel() > 0
+            ):
+                s_ids = sampler_output.sampled_token_ids
+                n_s = s_ids.numel()
+                n_r = num_sampled.numel()
+                packed = torch.cat(
+                    (
+                        s_ids.reshape(-1).to(torch.int32),
+                        num_sampled.reshape(-1).to(torch.int32),
+                        num_rejected.reshape(-1).to(torch.int32),
+                    )
+                )
+                rank0 = xpu_oneproc.exchange(packed, 1).view(2, -1)[0]
+                if xpu_oneproc.current_rank() != 0:
+                    s_ids.copy_(rank0[:n_s].view_as(s_ids).to(s_ids.dtype))
+                    num_sampled.copy_(
+                        rank0[n_s : n_s + n_r]
+                        .view_as(num_sampled)
+                        .to(num_sampled.dtype)
+                    )
+                    num_rejected.copy_(
+                        rank0[n_s + n_r :].view_as(num_rejected).to(num_rejected.dtype)
+                    )
+
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
             self.pp_handler.broadcast(
@@ -2454,6 +2487,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.sync_drafts(
                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits
                 )
+            if (
+                current_platform.is_xpu()
+                and self.parallel_config.tensor_parallel_size > 1
+            ):
+                from vllm.distributed.device_communicators import xpu_oneproc
+
+                if (
+                    xpu_oneproc.enabled()
+                    and xpu_oneproc.BATON is not None
+                    and all(xpu_oneproc.BATON.active)
+                    and draft_tokens.numel() > 0
+                ):
+                    dt_r0 = xpu_oneproc.exchange(
+                        draft_tokens.contiguous().to(torch.int32), 1
+                    ).view(2, *draft_tokens.shape)[0]
+                    if xpu_oneproc.current_rank() != 0:
+                        draft_tokens = dt_r0.to(draft_tokens.dtype)
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens

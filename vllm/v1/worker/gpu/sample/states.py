@@ -37,6 +37,9 @@ class SamplingStates:
         self.num_logprobs = np.empty(self.max_num_reqs, dtype=np.int32)
         # -1 means no logprobs are requested.
         self.num_logprobs.fill(NO_LOGPROBS)
+        # Dedicated per-instance RNG so TP workers sharing one process
+        # (Windows OneProcExecutor) draw identical per-request seeds.
+        self._rng = np.random.RandomState(0)
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
         temperature = sampling_params.temperature
@@ -54,7 +57,7 @@ class SamplingStates:
         seed = sampling_params.seed
         self.seeds_set[req_idx] = seed is not None
         if seed is None:
-            seed = np.random.randint(_NP_INT64_MIN, _NP_INT64_MAX, dtype=np.int64)
+            seed = int(self._rng.randint(_NP_INT64_MIN, _NP_INT64_MAX, dtype=np.int64))
         self.seeds.np[req_idx] = seed
 
         num_logprobs = sampling_params.logprobs
